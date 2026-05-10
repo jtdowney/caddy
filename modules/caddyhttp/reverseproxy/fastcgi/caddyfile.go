@@ -46,6 +46,10 @@ func init() {
 //	    read_timeout <duration>
 //	    write_timeout <duration>
 //	    capture_stderr
+//	    keepalive [on|off|<duration>]
+//	    keepalive_idle_timeout <duration> # default: 2m
+//	    keepalive_idle_conns <count>      # default: 0 (unlimited)
+//	    keepalive_idle_conns_per_host <count> # default: 32
 //	}
 func (t *Transport) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	d.Next() // consume transport name
@@ -114,6 +118,76 @@ func (t *Transport) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.ArgErr()
 			}
 			t.CaptureStderr = true
+
+		case "keepalive":
+			if t.KeepAlive == nil {
+				t.KeepAlive = new(KeepAlive)
+			}
+			if !d.NextArg() {
+				// bare "keepalive" => enabled, defaults
+				enabled := true
+				t.KeepAlive.Enabled = &enabled
+				continue
+			}
+			arg := d.Val()
+			switch arg {
+			case "off":
+				disabled := false
+				t.KeepAlive.Enabled = &disabled
+			case "on":
+				enabled := true
+				t.KeepAlive.Enabled = &enabled
+			default:
+				dur, err := caddy.ParseDuration(arg)
+				if err != nil {
+					return d.Errf("bad keepalive value %q: %v", arg, err)
+				}
+				enabled := true
+				t.KeepAlive.Enabled = &enabled
+				t.KeepAlive.IdleConnTimeout = caddy.Duration(dur)
+			}
+			if d.NextArg() {
+				return d.Errf("keepalive accepts at most one argument")
+			}
+
+		case "keepalive_idle_timeout":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			dur, err := caddy.ParseDuration(d.Val())
+			if err != nil {
+				return d.Errf("bad keepalive_idle_timeout value %s: %v", d.Val(), err)
+			}
+			if t.KeepAlive == nil {
+				t.KeepAlive = new(KeepAlive)
+			}
+			t.KeepAlive.IdleConnTimeout = caddy.Duration(dur)
+
+		case "keepalive_idle_conns":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			n, err := strconv.Atoi(d.Val())
+			if err != nil {
+				return d.Errf("bad keepalive_idle_conns value %s: %v", d.Val(), err)
+			}
+			if t.KeepAlive == nil {
+				t.KeepAlive = new(KeepAlive)
+			}
+			t.KeepAlive.MaxIdleConns = n
+
+		case "keepalive_idle_conns_per_host":
+			if !d.NextArg() {
+				return d.ArgErr()
+			}
+			n, err := strconv.Atoi(d.Val())
+			if err != nil {
+				return d.Errf("bad keepalive_idle_conns_per_host value %s: %v", d.Val(), err)
+			}
+			if t.KeepAlive == nil {
+				t.KeepAlive = new(KeepAlive)
+			}
+			t.KeepAlive.MaxIdleConnsPerHost = n
 
 		default:
 			return d.Errf("unrecognized subdirective %s", d.Val())
@@ -299,6 +373,79 @@ func parsePHPFastCGI(h httpcaddyfile.Helper) ([]httpcaddyfile.ConfigValue, error
 				args := dispenser.RemainingArgs()
 				dispenser.DeleteN(len(args) + 1)
 				fcgiTransport.CaptureStderr = true
+
+			case "keepalive":
+				args := dispenser.RemainingArgs()
+				dispenser.DeleteN(len(args) + 1)
+				if len(args) > 1 {
+					return nil, dispenser.Errf("keepalive accepts at most one argument, got %d", len(args))
+				}
+				if fcgiTransport.KeepAlive == nil {
+					fcgiTransport.KeepAlive = new(KeepAlive)
+				}
+				if len(args) == 0 {
+					enabled := true
+					fcgiTransport.KeepAlive.Enabled = &enabled
+				} else {
+					switch args[0] {
+					case "off":
+						disabled := false
+						fcgiTransport.KeepAlive.Enabled = &disabled
+					case "on":
+						enabled := true
+						fcgiTransport.KeepAlive.Enabled = &enabled
+					default:
+						dur, err := caddy.ParseDuration(args[0])
+						if err != nil {
+							return nil, dispenser.Errf("bad keepalive value %q: %v", args[0], err)
+						}
+						enabled := true
+						fcgiTransport.KeepAlive.Enabled = &enabled
+						fcgiTransport.KeepAlive.IdleConnTimeout = caddy.Duration(dur)
+					}
+				}
+
+			case "keepalive_idle_timeout":
+				if !dispenser.NextArg() {
+					return nil, dispenser.ArgErr()
+				}
+				dur, err := caddy.ParseDuration(dispenser.Val())
+				if err != nil {
+					return nil, dispenser.Errf("bad keepalive_idle_timeout value %s: %v", dispenser.Val(), err)
+				}
+				if fcgiTransport.KeepAlive == nil {
+					fcgiTransport.KeepAlive = new(KeepAlive)
+				}
+				fcgiTransport.KeepAlive.IdleConnTimeout = caddy.Duration(dur)
+				dispenser.DeleteN(2)
+
+			case "keepalive_idle_conns":
+				if !dispenser.NextArg() {
+					return nil, dispenser.ArgErr()
+				}
+				n, err := strconv.Atoi(dispenser.Val())
+				if err != nil {
+					return nil, dispenser.Errf("bad keepalive_idle_conns value %s: %v", dispenser.Val(), err)
+				}
+				if fcgiTransport.KeepAlive == nil {
+					fcgiTransport.KeepAlive = new(KeepAlive)
+				}
+				fcgiTransport.KeepAlive.MaxIdleConns = n
+				dispenser.DeleteN(2)
+
+			case "keepalive_idle_conns_per_host":
+				if !dispenser.NextArg() {
+					return nil, dispenser.ArgErr()
+				}
+				n, err := strconv.Atoi(dispenser.Val())
+				if err != nil {
+					return nil, dispenser.Errf("bad keepalive_idle_conns_per_host value %s: %v", dispenser.Val(), err)
+				}
+				if fcgiTransport.KeepAlive == nil {
+					fcgiTransport.KeepAlive = new(KeepAlive)
+				}
+				fcgiTransport.KeepAlive.MaxIdleConnsPerHost = n
+				dispenser.DeleteN(2)
 			}
 		}
 	}

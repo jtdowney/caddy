@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -43,6 +44,28 @@ var (
 
 func init() {
 	caddy.RegisterModule(Transport{})
+}
+
+// KeepAlive holds configuration for FastCGI connection reuse.
+//
+// When enabled, the transport sets the FCGI_KEEP_CONN flag in the
+// BeginRequest record and pools idle connections by upstream address
+// for reuse on subsequent requests.
+type KeepAlive struct {
+	// Whether keep-alive is enabled. Defaults to true when this block is
+	// set; the feature is off only when the entire block is omitted.
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// Maximum total idle connections across all upstreams. 0 = unlimited.
+	MaxIdleConns int `json:"max_idle_conns,omitempty"`
+
+	// Maximum idle connections kept per (network, address) upstream.
+	// Default: 32.
+	MaxIdleConnsPerHost int `json:"max_idle_conns_per_host,omitempty"`
+
+	// How long an idle connection may sit in the pool before being closed.
+	// Default: 2m.
+	IdleConnTimeout caddy.Duration `json:"idle_timeout,omitempty"`
 }
 
 // Transport facilitates FastCGI communication.
@@ -89,7 +112,12 @@ type Transport struct {
 	// be used instead.
 	CaptureStderr bool `json:"capture_stderr,omitempty"`
 
+	// Configures FastCGI Keep-Alive. Disabled by default; set
+	// `enabled: true` (JSON) or `keepalive on` (Caddyfile) to opt in.
+	KeepAlive *KeepAlive `json:"keep_alive,omitempty"`
+
 	serverSoftware string
+	pool           *connPool
 	logger         *zap.Logger
 }
 
@@ -118,6 +146,31 @@ func (t *Transport) Provision(ctx caddy.Context) error {
 		t.DialTimeout = caddy.Duration(3 * time.Second)
 	}
 
+	// Provision the keep-alive connection pool when enabled. If a KeepAlive
+	// block is present but Enabled is nil (e.g. only tuning keys were set),
+	// treat that as opt-in: silently ignoring tuning settings would surprise
+	// users.
+	if t.KeepAlive != nil {
+		if t.KeepAlive.Enabled == nil {
+			defaultOn := true
+			t.KeepAlive.Enabled = &defaultOn
+		}
+		if *t.KeepAlive.Enabled {
+			if t.KeepAlive.MaxIdleConnsPerHost == 0 {
+				t.KeepAlive.MaxIdleConnsPerHost = 32
+			}
+			if t.KeepAlive.IdleConnTimeout == 0 {
+				t.KeepAlive.IdleConnTimeout = caddy.Duration(2 * time.Minute)
+			}
+			t.pool = newConnPool(
+				t.KeepAlive.MaxIdleConnsPerHost,
+				t.KeepAlive.MaxIdleConns,
+				time.Duration(t.KeepAlive.IdleConnTimeout),
+			)
+			t.pool.startJanitor()
+		}
+	}
+
 	var b strings.Builder
 
 	for i, split := range t.SplitPath {
@@ -140,6 +193,32 @@ func (t *Transport) Provision(ctx caddy.Context) error {
 		b.Reset()
 	}
 
+	return nil
+}
+
+// Validate rejects negative pool sizes, which would otherwise silently mean
+// "unlimited" and surprise operators who used `-1` to disable a knob.
+func (t *Transport) Validate() error {
+	if t.KeepAlive == nil {
+		return nil
+	}
+	if t.KeepAlive.MaxIdleConns < 0 {
+		return fmt.Errorf("keepalive_idle_conns must be >= 0, got %d", t.KeepAlive.MaxIdleConns)
+	}
+	if t.KeepAlive.MaxIdleConnsPerHost < 0 {
+		return fmt.Errorf("keepalive_idle_conns_per_host must be >= 0, got %d", t.KeepAlive.MaxIdleConnsPerHost)
+	}
+	if t.KeepAlive.IdleConnTimeout < 0 {
+		return fmt.Errorf("keepalive_idle_timeout must be >= 0, got %s", time.Duration(t.KeepAlive.IdleConnTimeout))
+	}
+	return nil
+}
+
+// Cleanup drains the keep-alive connection pool, if any.
+func (t *Transport) Cleanup() error {
+	if t.pool != nil {
+		t.pool.closeAll()
+	}
 	return nil
 }
 
@@ -201,32 +280,66 @@ func (t Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		)
 	}
 
-	// connect to the backend
-	dialer := net.Dialer{Timeout: time.Duration(t.DialTimeout)}
-	conn, err := dialer.DialContext(ctx, network, address)
-	if err != nil {
-		return nil, fmt.Errorf("dialing backend: %v", err)
-	}
-	defer func() {
-		// conn will be closed with the response body unless there's an error
-		if err != nil {
-			conn.Close()
+	key := network + "|" + address
+	useKeepAlive := t.pool != nil
+
+	// Try once with a pooled conn (if available); on early failure, retry
+	// once with a freshly-dialed conn. This guards against the worker-recycle
+	// race where pool.get returns a conn moments before the upstream closes
+	// it (Caddy v1 issue #1123).
+	pooled := false
+	for attempt := range 2 {
+		var conn net.Conn
+		if attempt == 0 && useKeepAlive {
+			conn = t.pool.get(key)
+			pooled = conn != nil
 		}
-	}()
+		if conn == nil {
+			dialer := net.Dialer{Timeout: time.Duration(t.DialTimeout)}
+			conn, err = dialer.DialContext(ctx, network, address)
+			if err != nil {
+				return nil, fmt.Errorf("dialing backend: %v", err)
+			}
+		}
 
-	// create the client that will facilitate the protocol
-	client := client{
-		rwc:    conn,
-		reqID:  1,
-		logger: logger,
-		stderr: t.CaptureStderr,
+		var resp *http.Response
+		resp, err = t.exchange(r, conn, useKeepAlive, key, env, logger)
+		if err == nil {
+			return resp, nil
+		}
+		// On error, exchange did not transfer ownership of conn to a response
+		// body, so closing it here is always correct. Whether we then retry on
+		// a fresh dial is a separate decision that does not affect ownership.
+		conn.Close()
+		if pooled && attempt == 0 && bodyIsReplayable(r) && isRetryableEarlyFailure(err) {
+			pooled = false
+			continue
+		}
+		return nil, err
 	}
+	return nil, errors.New("fastcgi: exhausted retries") // unreachable
+}
 
-	// read/write timeouts
-	if err = client.SetReadTimeout(time.Duration(t.ReadTimeout)); err != nil {
+// exchange performs a single FastCGI request/response over conn using a
+// freshly-constructed client. It does not own conn's close behavior on error;
+// callers must close conn when err != nil.
+func (t Transport) exchange(r *http.Request, conn net.Conn, useKeepAlive bool, key string, env envVars, logger *zap.Logger) (*http.Response, error) {
+	client := client{
+		rwc: conn,
+		// FastCGI request IDs are per-connection; we never multiplex (one
+		// request in flight per conn), so a constant ID is safe and the spec
+		// allows reuse after EndRequest. See FastCGI 1.0 section 3.3.
+		reqID:     1,
+		keepAlive: useKeepAlive,
+		pool:      t.pool,
+		key:       key,
+		logger:    logger,
+		stderr:    t.CaptureStderr,
+	}
+	if err := client.SetReadTimeout(time.Duration(t.ReadTimeout)); err != nil {
 		return nil, fmt.Errorf("setting read timeout: %v", err)
 	}
-	if err = client.SetWriteTimeout(time.Duration(t.WriteTimeout)); err != nil {
+	if err := client.SetWriteTimeout(time.Duration(t.WriteTimeout)); err != nil {
 		return nil, fmt.Errorf("setting write timeout: %v", err)
 	}
 
@@ -235,22 +348,48 @@ func (t Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		contentLength, _ = strconv.ParseInt(r.Header.Get("Content-Length"), 10, 64)
 	}
 
-	var resp *http.Response
 	switch r.Method {
 	case http.MethodHead:
-		resp, err = client.Head(env)
+		return client.Head(env)
 	case http.MethodGet:
-		resp, err = client.Get(env, r.Body, contentLength)
+		return client.Get(env, r.Body, contentLength)
 	case http.MethodOptions:
-		resp, err = client.Options(env)
+		return client.Options(env)
 	default:
-		resp, err = client.Post(env, r.Method, r.Header.Get("Content-Type"), r.Body, contentLength)
+		return client.Post(env, r.Method, r.Header.Get("Content-Type"), r.Body, contentLength)
 	}
-	if err != nil {
-		return nil, err
-	}
+}
 
-	return resp, nil
+// isRetryableEarlyFailure reports whether err looks like a write to an
+// upstream that closed the connection before we sent the request. It is
+// intentionally strict: only EPIPE/ECONNRESET wrapped in a *net.OpError
+// whose Op == "write" qualify. A read-side EPIPE/ECONNRESET would mean the
+// upstream may have already started or finished processing the request, and
+// retrying could duplicate side effects in PHP-FPM scripts (DB writes,
+// mail, session updates). We also do NOT retry on io.EOF / io.ErrUnexpectedEOF
+// for the same reason.
+func isRetryableEarlyFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	var oe *net.OpError
+	if !errors.As(err, &oe) {
+		return false
+	}
+	if oe.Op != "write" {
+		return false
+	}
+	return errors.Is(oe.Err, syscall.EPIPE) || errors.Is(oe.Err, syscall.ECONNRESET)
+}
+
+// bodyIsReplayable reports whether the request body is safe to replay on a
+// retry. Strict: only nil or http.NoBody qualifies. A non-nil body, even
+// with ContentLength == 0, may have been consumed by the first attempt
+// (client.Do io.Copies the entire request body regardless of declared
+// length), which would leave the second attempt with an empty payload.
+// Real-body replay would require r.GetBody; that is a follow-up.
+func bodyIsReplayable(r *http.Request) bool {
+	return r.Body == nil || r.Body == http.NoBody
 }
 
 // buildEnv returns a set of CGI environment variables for the request.
@@ -514,6 +653,8 @@ var (
 	_ zapcore.ObjectMarshaler = (*loggableEnv)(nil)
 
 	_ caddy.Provisioner              = (*Transport)(nil)
+	_ caddy.Validator                = (*Transport)(nil)
+	_ caddy.CleanerUpper             = (*Transport)(nil)
 	_ http.RoundTripper              = (*Transport)(nil)
 	_ reverseproxy.BufferedTransport = (*Transport)(nil)
 )

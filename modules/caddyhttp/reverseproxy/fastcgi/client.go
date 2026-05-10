@@ -37,6 +37,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -128,11 +129,13 @@ var pad [maxPad]byte
 // client implements a FastCGI client, which is a standard for
 // interfacing external applications with Web servers.
 type client struct {
-	rwc net.Conn
-	// keepAlive bool // TODO: implement
-	reqID  uint16
-	stderr bool
-	logger *zap.Logger
+	rwc       net.Conn
+	keepAlive bool
+	pool      *connPool
+	key       string
+	reqID     uint16
+	stderr    bool
+	logger    *zap.Logger
 }
 
 // Do made the request and returns a io.Reader that translates the data read
@@ -152,7 +155,11 @@ func (c *client) Do(p map[string]string, req io.Reader) (r io.Reader, err error)
 	writer.buf.Reset()
 	defer bufPool.Put(writer.buf)
 
-	err = writer.writeBeginRequest(uint16(Responder), 0)
+	flags := uint8(0)
+	if c.keepAlive {
+		flags = FCGIKeepConn
+	}
+	err = writer.writeBeginRequest(uint16(Responder), flags)
 	if err != nil {
 		return r, err
 	}
@@ -180,31 +187,48 @@ func (c *client) Do(p map[string]string, req io.Reader) (r io.Reader, err error)
 }
 
 // clientCloser is a io.ReadCloser. It wraps a io.Reader with a Closer
-// that closes the client connection.
+// that either returns the underlying connection to a pool or closes it.
+// Close is idempotent under concurrent callers: the atomic CAS guarantees
+// the pool-return / connection-close path runs at most once even if a
+// double Close races (e.g. response body Close + transport cleanup).
 type clientCloser struct {
-	rwc net.Conn
-	r   *streamReader
+	rwc  net.Conn
+	r    *streamReader
+	pool *connPool // nil when keep-alive is disabled
+	key  string    // pool key when pool != nil
 	io.Reader
 
 	status int
 	logger *zap.Logger
+	closed atomic.Bool
 }
 
-func (f clientCloser) Close() error {
+func (f *clientCloser) Close() error {
+	if !f.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+
 	stderr := f.r.stderr.Bytes()
-	if len(stderr) == 0 {
-		return f.rwc.Close()
+	if len(stderr) > 0 {
+		logLevel := zapcore.WarnLevel
+		if f.status >= 400 {
+			logLevel = zapcore.ErrorLevel
+		}
+		if c := f.logger.Check(logLevel, "stderr"); c != nil {
+			c.Write(zap.ByteString("body", stderr))
+		}
 	}
 
-	logLevel := zapcore.WarnLevel
-	if f.status >= 400 {
-		logLevel = zapcore.ErrorLevel
+	// Return to pool only if keep-alive is on AND the FastCGI EndRequest
+	// record was fully consumed. Otherwise the conn has unread protocol
+	// state and would corrupt the next request.
+	if f.pool != nil && f.r.endRequestSeen {
+		// Clear request deadlines so the next caller starts clean.
+		_ = f.rwc.SetDeadline(time.Time{})
+		if f.pool.put(f.key, f.rwc) {
+			return nil
+		}
 	}
-
-	if c := f.logger.Check(logLevel, "stderr"); c != nil {
-		c.Write(zap.ByteString("body", stderr))
-	}
-
 	return f.rwc.Close()
 }
 
@@ -252,13 +276,17 @@ func (c *client) Request(p map[string]string, req io.Reader) (resp *http.Respons
 		status: resp.StatusCode,
 		logger: noopLogger,
 	}
+	if c.keepAlive {
+		closer.pool = c.pool
+		closer.key = c.key
+	}
 	if chunked(resp.TransferEncoding) {
 		closer.Reader = httputil.NewChunkedReader(rb)
 	}
 	if c.stderr {
 		closer.logger = c.logger
 	}
-	resp.Body = closer
+	resp.Body = &closer
 
 	return resp, err
 }

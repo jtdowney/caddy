@@ -17,7 +17,16 @@ package fastcgi
 import (
 	"bytes"
 	"encoding/binary"
+	"sync"
 )
+
+// bufPool reuses *bytes.Buffer instances across streamWriter constructions
+// so each request doesn't allocate a fresh one.
+var bufPool = sync.Pool{
+	New: func() any {
+		return new(bytes.Buffer)
+	},
+}
 
 // streamWriter abstracts out the separation of a stream into discrete records.
 // It only writes maxWrite bytes at a time.

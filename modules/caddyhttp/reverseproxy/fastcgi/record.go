@@ -20,6 +20,14 @@ import (
 	"io"
 )
 
+// errEndRequestDrained is returned from record.fill when (and only when) an
+// EndRequest record was parsed AND its body+padding were fully drained, so
+// the connection is at a clean record boundary. Callers must convert this
+// to io.EOF for upstream consumers; the sentinel exists to distinguish
+// "clean end of response" from "io.EOF mid-stream" (e.g. peer closed before
+// EndRequest), which leaves the connection unsafe to reuse.
+var errEndRequestDrained = errors.New("fcgi: end request record drained")
+
 type record struct {
 	h       header
 	lr      io.LimitedReader
@@ -41,8 +49,17 @@ func (rec *record) fill(r io.Reader) (err error) {
 		return err
 	}
 	if rec.h.Type == EndRequest {
-		err = io.EOF
-		return err
+		// Drain the EndRequest body and any padding so the connection is
+		// at a clean record boundary. Leaving these bytes on the wire
+		// causes cross-request response contamination when the connection
+		// is reused (Caddy v1 issue #1204).
+		total := int64(rec.h.ContentLength) + int64(rec.h.PaddingLength)
+		if total > 0 {
+			if _, err = io.CopyN(io.Discard, r, total); err != nil {
+				return err
+			}
+		}
+		return errEndRequestDrained
 	}
 	rec.lr.N = int64(rec.h.ContentLength)
 	rec.padding = int64(rec.h.PaddingLength)

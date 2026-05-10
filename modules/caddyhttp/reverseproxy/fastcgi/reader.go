@@ -16,19 +16,30 @@ package fastcgi
 
 import (
 	"bytes"
+	"errors"
 	"io"
 )
 
 type streamReader struct {
-	c      *client
-	rec    record
-	stderr bytes.Buffer
+	c              *client
+	rec            record
+	stderr         bytes.Buffer
+	endRequestSeen bool
 }
 
 func (w *streamReader) Read(p []byte) (n int, err error) {
 	for !w.rec.hasMore() {
 		err = w.rec.fill(w.c.rwc)
 		if err != nil {
+			// Distinguish a clean end-of-response (EndRequest record parsed
+			// and fully drained, so the connection is at a record boundary
+			// and safe to pool) from any other error including a mid-stream
+			// io.EOF (peer closed before EndRequest, so the connection has
+			// unread protocol state and MUST be closed, not pooled).
+			if errors.Is(err, errEndRequestDrained) {
+				w.endRequestSeen = true
+				return 0, io.EOF
+			}
 			return 0, err
 		}
 
